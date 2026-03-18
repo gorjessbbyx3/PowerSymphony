@@ -1,28 +1,21 @@
 version: 0.1.0
 vars:
-  agent_id: "self_improving_writer"
-  score_threshold: 8.0
+  agent_id: self_improving_writer
+  score_threshold: 8
   max_refinement_iterations: 3
 graph:
   id: self_improving_agent
-  description: >
-    A single agent that writes a response, scores it with an LLM judge,
-    iteratively refines it until the quality score meets the threshold,
-    then saves the performance record for cross-run learning.
-    The more it runs, the better it gets.
+  description: |
+    A single agent that writes a response, scores it with an LLM judge, iteratively refines it until the quality score meets the threshold, then saves the performance record for cross-run learning. The more it runs, the better it gets.
   log_level: INFO
   start:
     - Writer
   nodes:
     - id: Writer
       type: agent
-      description: >
-        Writes a high-quality response, then uses self-improvement tools
-        to evaluate, refine, and learn from the interaction.
       config:
-        provider: openai
         name: gpt-4o
-        api_key: ${API_KEY}
+        provider: openai
         role: |
           You are an expert writer and self-improving AI agent.
 
@@ -52,9 +45,16 @@ graph:
 
           Present the final refined output to the user, then briefly note
           the score achieved and any key lessons learned.
+        base_url: ${BASE_URL}
+        api_key: ${API_KEY}
         params:
           max_tokens: 8192
           temperature: 0.5
+        tooling: []
+        thinking: null
+        memories: []
+        skills: null
+        retry: null
         tools:
           - name: get_past_runs
           - name: get_best_prompt
@@ -62,6 +62,10 @@ graph:
           - name: save_performance
           - name: improve_my_prompt
           - name: score_my_output
+      description: |
+        Writes a high-quality response, then uses self-improvement tools to evaluate, refine, and learn from the interaction.
+      context_window: 0
+      log_output: true
       edges:
         - target: __end__
           condition: always
