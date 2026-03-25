@@ -84,4 +84,28 @@ def init_schema():
                 resolved_at TIMESTAMP WITH TIME ZONE
             );
             CREATE INDEX IF NOT EXISTS idx_mission_votes_mission_id ON mission_votes(mission_id);
+
+            CREATE TABLE IF NOT EXISTS mission_deliverables (
+                id SERIAL PRIMARY KEY,
+                mission_id INTEGER NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+                phase_name VARCHAR(255) NOT NULL,
+                agent_id VARCHAR(100) NOT NULL,
+                title VARCHAR(500) NOT NULL,
+                content TEXT NOT NULL,
+                deliverable_type VARCHAR(50) NOT NULL DEFAULT 'document',
+                metadata JSONB DEFAULT '{}',
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS idx_mission_deliverables_mission_id ON mission_deliverables(mission_id);
+
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                id SERIAL PRIMARY KEY,
+                agent_id VARCHAR(100) NOT NULL,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                mission_id INTEGER REFERENCES missions(id) ON DELETE SET NULL,
+                memory_type VARCHAR(50) NOT NULL DEFAULT 'learning',
+                content TEXT NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_memory_agent_user ON agent_memory(agent_id, user_id);
         """)

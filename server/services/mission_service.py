@@ -5,6 +5,7 @@ import random
 from datetime import datetime, timezone
 
 from server.services.db import get_cursor
+from server.services.agent_llm import call_agent_llm, call_agent_json, generate_deliverable
 
 logger = logging.getLogger(__name__)
 
@@ -43,48 +44,60 @@ def _elect_leader(goal: str) -> str:
 
 
 def _generate_election_discussion(goal: str, elected_id: str) -> list:
-    """Generate the agent discussion about who should lead this mission."""
+    """Generate the agent discussion about who should lead this mission — LLM-powered."""
     elected = AGENT_MAP[elected_id]
+    elected_name = elected["name"].split("—")[0].strip()
     messages = []
 
-    # Alex kicks off
+    # Alex nominates (always starts the election)
     if elected_id == "team_leader":
+        nom = call_agent_llm(
+            "team_leader", goal, "",
+            "You're nominating yourself as project lead because this goal spans multiple domains. "
+            "Explain why you're the best fit in 2 sentences."
+        )
         messages.append({
             "agent_id": "team_leader",
-            "content": f"I'll take the lead on this one. The goal spans multiple domains, so you need someone who can coordinate across all departments. I'm proposing myself as project lead.",
+            "content": nom or f"I'll take the lead on this one. The goal spans multiple domains, so you need a cross-functional coordinator.",
             "metadata": {"type": "election", "phase": "nomination", "nominee": "team_leader"}
         })
     else:
+        nom = call_agent_llm(
+            "team_leader", goal, "",
+            f"Nominate {elected_name} ({elected['role']}) as project lead. Explain why their expertise "
+            f"is the best fit for the goal: '{goal}'. 2 sentences."
+        )
         messages.append({
             "agent_id": "team_leader",
-            "content": f"Looking at this mission, I think **{elected['name'].split('—')[0].strip()}** should lead this project. Their expertise in {elected['role']} is the best fit for what we're trying to accomplish. What does the team think?",
+            "content": nom or f"I think **{elected_name}** should lead this project. Their expertise in {elected['role']} is the best fit.",
             "metadata": {"type": "election", "phase": "nomination", "nominee": elected_id}
         })
 
-    # 2-3 agents weigh in
+    # 2 agents weigh in
     supporters = [a for a in TEAM_AGENTS if a["id"] != "team_leader" and a["id"] != elected_id]
     random.shuffle(supporters)
 
-    support_1 = supporters[0]
-    messages.append({
-        "agent_id": support_1["id"],
-        "content": f"I agree. {elected['name'].split('—')[0].strip()}'s background makes them the right person to drive this. I'm ready to support however they need.",
-        "metadata": {"type": "election", "phase": "discussion"}
-    })
-
-    if len(supporters) > 1:
-        support_2 = supporters[1]
+    for supporter in supporters[:2]:
+        support = call_agent_llm(
+            supporter["id"], goal, f"{elected_name} has been nominated as project lead.",
+            f"Express agreement with {elected_name} leading this mission. Be brief — 1 sentence."
+        )
         messages.append({
-            "agent_id": support_2["id"],
-            "content": f"Makes sense to me. I'll coordinate with {elected['name'].split('—')[0].strip()} on my deliverables. Let's get started.",
+            "agent_id": supporter["id"],
+            "content": support or f"Agreed — {elected_name} is the right person for this.",
             "metadata": {"type": "election", "phase": "discussion"}
         })
 
     # Elected leader accepts
     if elected_id != "team_leader":
+        accept = call_agent_llm(
+            elected_id, goal, "",
+            "You've been elected as project lead. Accept the role with confidence and briefly describe "
+            "your initial approach. 2 sentences."
+        )
         messages.append({
             "agent_id": elected_id,
-            "content": f"Thanks for the confidence. I'll take the lead on this mission. Let me start by breaking down the goal and figuring out what we each need to tackle. I'll have assignments ready shortly.",
+            "content": accept or f"Thanks for the confidence. I'll start breaking down the goal and have assignments ready shortly.",
             "metadata": {"type": "election", "phase": "accepted", "role": "project_lead"}
         })
 
@@ -161,14 +174,24 @@ def get_votes(mission_id: int) -> list:
 
 
 def _agent_pick(agent_id: str, topic: str, options: list) -> str:
-    """Simulate an agent choosing from options based on their expertise."""
+    """Agent chooses from options using LLM reasoning, with fallback."""
+    result = call_agent_llm(
+        agent_id, topic, f"Options: {', '.join(options)}",
+        f"Pick ONE of these options for the team vote on '{topic}'. "
+        f"Reply with ONLY the exact text of your chosen option, nothing else.",
+    )
+    if result:
+        # Match the LLM response to one of the options
+        result_clean = result.strip().strip('"').strip("'")
+        for opt in options:
+            if opt.lower() in result_clean.lower() or result_clean.lower() in opt.lower():
+                return opt
+
+    # Fallback: weighted random
     topic_lower = topic.lower()
     affinities = LEADER_AFFINITIES.get(agent_id, [])
-    # If the agent has domain expertise relevant to the topic, they're more
-    # opinionated (lean toward first option). Otherwise, slightly random.
     has_expertise = any(kw in topic_lower for kw in affinities)
     if has_expertise:
-        # Expert agents lean toward the first option (usually the "better" one)
         weights = [3] + [1] * (len(options) - 1)
     else:
         weights = [1] * len(options)
@@ -363,7 +386,15 @@ def create_mission(user_id: int, goal: str) -> dict:
     # Elect a project leader based on the mission goal
     elected_leader = _elect_leader(goal)
 
-    context = {"elected_leader": elected_leader}
+    # Retrieve relevant memories from past missions
+    leader_memories = get_agent_memories(elected_leader, user_id, limit=5)
+    memory_context = ""
+    if leader_memories:
+        memory_context = "Learnings from previous missions:\n" + "\n".join(
+            f"- {m['content']}" for m in leader_memories
+        )
+
+    context = {"elected_leader": elected_leader, "memory_context": memory_context}
     with get_cursor() as cur:
         cur.execute(
             """INSERT INTO missions (user_id, goal, status, context)
@@ -493,16 +524,395 @@ def _get_mission_leader(mission: dict) -> str:
 
 
 def _maybe_agent_chatter(mission_id: int, mission: dict, leader_id: str, user_msg: str):
-    """During execution, agents spontaneously share updates, talk to each
-    other, debate, react, and show their thinking — making HQ feel alive."""
-    # Always generate at least one interaction, sometimes two
-    _generate_agent_interaction(mission_id, mission, leader_id)
-    if random.random() < 0.35:
-        _generate_agent_interaction(mission_id, mission, leader_id)
+    """During execution, agents produce real work: progress updates, cross-team
+    collaboration, deliverables, and phase transitions — powered by LLM calls."""
+    goal = mission.get("goal", "")
+    plan = mission.get("plan")
+    if isinstance(plan, str):
+        try:
+            plan = json.loads(plan)
+        except (json.JSONDecodeError, TypeError):
+            plan = {}
+
+    # Determine current phase progress from context
+    ctx = _get_context(mission)
+    current_phase_idx = ctx.get("current_phase", 0)
+    phases = plan.get("phases", []) if isinstance(plan, dict) else []
+    current_phase = phases[current_phase_idx] if current_phase_idx < len(phases) else None
+
+    # Pick 2-3 agents assigned to current phase for focused interaction
+    if current_phase:
+        assigned = current_phase.get("assigned_to", [])
+        active_agents = [a for a in TEAM_AGENTS if a["id"] in assigned and a["id"] != leader_id]
+    else:
+        active_agents = [a for a in TEAM_AGENTS if a["id"] != leader_id]
+
+    if not active_agents:
+        active_agents = [a for a in TEAM_AGENTS if a["id"] != leader_id]
+
+    random.shuffle(active_agents)
+
+    # Generate a real interaction based on current phase
+    _generate_real_interaction(mission_id, mission, leader_id, active_agents[:2], current_phase, user_msg)
+
+    # Check if phase should advance
+    if current_phase and _should_advance_phase(mission_id, ctx, phases):
+        _advance_phase(mission_id, mission, ctx, phases, leader_id)
+
+
+def _get_context(mission: dict) -> dict:
+    """Extract parsed context dict from mission."""
+    ctx = mission.get("context")
+    if isinstance(ctx, str):
+        try:
+            return json.loads(ctx)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return ctx if isinstance(ctx, dict) else {}
+
+
+def _update_context(mission_id: int, updates: dict):
+    """Merge updates into mission context JSON."""
+    with get_cursor() as cur:
+        cur.execute("SELECT context FROM missions WHERE id = %s", (mission_id,))
+        row = cur.fetchone()
+        ctx = row["context"] if row else {}
+        if isinstance(ctx, str):
+            try:
+                ctx = json.loads(ctx)
+            except (json.JSONDecodeError, TypeError):
+                ctx = {}
+        if not isinstance(ctx, dict):
+            ctx = {}
+        ctx.update(updates)
+        cur.execute(
+            "UPDATE missions SET context = %s, updated_at = NOW() WHERE id = %s",
+            (json.dumps(ctx), mission_id),
+        )
+
+
+def _generate_real_interaction(mission_id: int, mission: dict, leader_id: str,
+                                agents: list, current_phase: dict | None, user_msg: str):
+    """Generate LLM-powered agent interactions for the current phase."""
+    goal = mission.get("goal", "")
+    phase_name = current_phase["name"] if current_phase else "Execution"
+    phase_tasks = ", ".join(current_phase.get("tasks", [])) if current_phase else "general project work"
+
+    if not agents:
+        return
+
+    agent_a = agents[0]
+    agent_b = agents[1] if len(agents) > 1 else None
+
+    # Pick an interaction pattern weighted by phase progress
+    ctx = _get_context(mission)
+    interaction_count = ctx.get("interaction_count", 0)
+    _update_context(mission_id, {"interaction_count": interaction_count + 1})
+
+    # Choose pattern: early = more thinking/questions, later = more progress/handoffs
+    if interaction_count < 3:
+        pattern = random.choice(["thinking", "question", "collab"])
+    elif interaction_count < 6:
+        pattern = random.choice(["progress", "debate", "breakthrough", "collab"])
+    else:
+        pattern = random.choice(["progress", "handoff", "breakthrough", "deliverable"])
+
+    a_name = agent_a["name"].split("—")[0].strip()
+
+    if pattern == "deliverable" and current_phase:
+        # Agent produces a real deliverable
+        deliverables = current_phase.get("deliverables", [])
+        if deliverables:
+            title = random.choice(deliverables)
+            content = generate_deliverable(agent_a["id"], goal, phase_name, title)
+            if content:
+                _save_deliverable(mission_id, phase_name, agent_a["id"], title, content)
+                _add_message(mission_id, "agent", agent_a["id"],
+                    f"I've completed the **{title}** deliverable for {phase_name}. "
+                    f"It's been added to the mission workspace. Here's a summary of what's in it:\n\n"
+                    f"{content[:300]}..." if len(content) > 300 else content,
+                    {"type": "deliverable", "status": "completed", "progress": 100,
+                     "current_task": title, "thinking": f"Finalized {title}. Quality-checked against acceptance criteria."})
+                return
+
+    # For all other patterns, use LLM to generate the interaction
+    if pattern == "thinking":
+        result = call_agent_llm(
+            agent_a["id"], goal, f"Current phase: {phase_name}\nTasks: {phase_tasks}",
+            "Share your internal reasoning about your current work. Think out loud about a tradeoff, "
+            "risk, or decision you're working through. Be specific to the mission. 2-3 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"], result or f"Working through the {phase_name} requirements...", {
+            "type": "thinking", "status": "analyzing",
+            "confidence": random.randint(65, 85),
+            "current_task": phase_tasks[:60],
+            "thinking": result or "Analyzing approach options.",
+        })
+
+    elif pattern == "progress":
+        progress_pct = random.randint(30, 90)
+        result = call_agent_llm(
+            agent_a["id"], goal, f"Current phase: {phase_name}\nTasks: {phase_tasks}",
+            f"Give a brief progress update. You're approximately {progress_pct}% done with your work "
+            f"in this phase. Mention specific things you've completed and what's remaining. 2-3 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            result or f"Progress update: I'm at **{progress_pct}%** on my deliverables for {phase_name}.", {
+            "type": "progress_update", "status": "working", "progress": progress_pct,
+            "current_task": phase_tasks[:60],
+            "thinking": f"On track at {progress_pct}%. Monitoring quality metrics.",
+        })
+
+    elif pattern == "question" and agent_b:
+        b_name = agent_b["name"].split("—")[0].strip()
+        q_result = call_agent_llm(
+            agent_a["id"], goal,
+            f"Current phase: {phase_name}\nTasks: {phase_tasks}\nYou need input from {b_name} ({agent_b['role']}).",
+            f"Ask {b_name} a specific question about a dependency or piece of information you need. Be concrete. 1-2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            q_result or f"@{b_name}, I need your input on something for {phase_name}.", {
+            "type": "conversation", "to_agent": agent_b["id"], "status": "collaborating",
+            "confidence": random.randint(65, 85),
+            "thinking": f"Need {b_name}'s input to unblock my work stream.",
+        })
+
+        a_result = call_agent_llm(
+            agent_b["id"], goal,
+            f"Current phase: {phase_name}\n{a_name} asked: {q_result or 'a question about your work'}",
+            f"Answer {a_name}'s question with specific, helpful details. 1-2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_b["id"],
+            a_result or f"Sure {a_name}, sending that over now.", {
+            "type": "conversation", "reply_to": agent_a["id"], "to_agent": agent_a["id"],
+            "status": "collaborating",
+            "thinking": f"Providing {a_name} with the information they need.",
+        })
+
+    elif pattern == "debate" and agent_b:
+        b_name = agent_b["name"].split("—")[0].strip()
+        debate_result_a = call_agent_llm(
+            agent_a["id"], goal,
+            f"Current phase: {phase_name}\nTasks: {phase_tasks}",
+            f"Propose an approach for part of the work, stating why you think it's best. Be specific. 2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            debate_result_a or f"I think we should take a different approach to part of {phase_name}.", {
+            "type": "debate", "to_agent": agent_b["id"], "status": "debating",
+            "confidence": random.randint(70, 85),
+            "thinking": f"Proposing my preferred approach based on domain expertise.",
+        })
+
+        debate_result_b = call_agent_llm(
+            agent_b["id"], goal,
+            f"Current phase: {phase_name}\n{a_name} proposed: {debate_result_a or 'an approach'}",
+            f"Respectfully push back or build on {a_name}'s proposal. Offer an alternative perspective. 2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_b["id"],
+            debate_result_b or f"Good point {a_name}, but I'd suggest a different angle.", {
+            "type": "debate", "reply_to": agent_a["id"], "to_agent": agent_a["id"],
+            "status": "debating",
+            "confidence": random.randint(70, 85),
+            "thinking": f"Offering alternative perspective to strengthen the approach.",
+        })
+
+        # Leader resolves
+        resolve = call_agent_llm(
+            leader_id, goal,
+            f"{a_name}: {debate_result_a}\n{b_name}: {debate_result_b}",
+            f"As project lead, resolve this debate constructively. Find a compromise or pick the best approach. 2 sentences."
+        )
+        leader_name = AGENT_MAP[leader_id]["name"].split("—")[0].strip()
+        _add_message(mission_id, "agent", leader_id,
+            resolve or f"Good points from both sides. Let's combine the best of both approaches.", {
+            "type": "debate_resolution", "status": "resolved", "confidence": 90,
+            "thinking": "Synthesizing both perspectives for the strongest approach.",
+        })
+
+    elif pattern == "breakthrough":
+        result = call_agent_llm(
+            agent_a["id"], goal,
+            f"Current phase: {phase_name}\nTasks: {phase_tasks}",
+            "Share an exciting discovery or insight you found during your work. "
+            "Be specific about what you found and why it matters for the project. 2-3 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            result or f"I just found something significant in my {phase_name} work.", {
+            "type": "breakthrough", "status": "breakthrough", "confidence": 92,
+            "thinking": "Major finding that could accelerate our timeline.",
+        })
+
+    elif pattern == "handoff" and agent_b:
+        b_name = agent_b["name"].split("—")[0].strip()
+        result = call_agent_llm(
+            agent_a["id"], goal,
+            f"Current phase: {phase_name}\nHanding off work to {b_name} ({agent_b['role']}).",
+            f"Describe what you're handing off to {b_name}. Mention key findings and what they need to know. 2-3 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            result or f"@{b_name}, my deliverable is ready for handoff.", {
+            "type": "handoff", "to_agent": agent_b["id"], "status": "handing_off",
+            "progress": 100,
+            "thinking": f"Deliverable complete. Clean handoff to {b_name}.",
+        })
+        recv = call_agent_llm(
+            agent_b["id"], goal,
+            f"{a_name} handed off: {result or 'their deliverable'}",
+            f"Acknowledge receiving {a_name}'s handoff. Mention how you'll use it. 1-2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_b["id"],
+            recv or f"Received, thanks {a_name}. Incorporating this now.", {
+            "type": "handoff_received", "reply_to": agent_a["id"], "to_agent": agent_a["id"],
+            "status": "working", "progress": 10,
+            "thinking": f"Processing {a_name}'s handoff. Mapping against my current work.",
+        })
+
+    elif pattern == "collab":
+        result = call_agent_llm(
+            agent_a["id"], goal,
+            f"Current phase: {phase_name}\nTasks: {phase_tasks}",
+            "Share a quick collaboration update with the team. Mention what you're working on and how it connects to other team members' work. 2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            result or f"Quick update on my {phase_name} work stream.", {
+            "type": "conversation", "status": "collaborating",
+            "confidence": random.randint(70, 88),
+            "current_task": phase_tasks[:60],
+            "thinking": "Keeping the team aligned on my progress.",
+        })
+
+    else:
+        # Default: simple progress
+        result = call_agent_llm(
+            agent_a["id"], goal, f"Current phase: {phase_name}",
+            "Give a brief status update on your work. 1-2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_a["id"],
+            result or f"Making solid progress on {phase_name}.", {
+            "type": "chatter", "status": "working",
+            "progress": random.randint(30, 75),
+            "thinking": "Steady progress. No blockers.",
+        })
+
+
+def _save_deliverable(mission_id: int, phase_name: str, agent_id: str, title: str, content: str):
+    """Save a deliverable to the database."""
+    with get_cursor() as cur:
+        cur.execute(
+            """INSERT INTO mission_deliverables (mission_id, phase_name, agent_id, title, content, deliverable_type)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (mission_id, phase_name, agent_id, title, content, "document"),
+        )
+
+
+def _should_advance_phase(mission_id: int, ctx: dict, phases: list) -> bool:
+    """Check if the current phase has enough interactions to advance."""
+    current_idx = ctx.get("current_phase", 0)
+    interaction_count = ctx.get("interaction_count", 0)
+    # Advance every 4-6 interactions (varies)
+    threshold = ctx.get("phase_threshold", random.randint(4, 6))
+    return interaction_count >= threshold and current_idx < len(phases) - 1
+
+
+def _advance_phase(mission_id: int, mission: dict, ctx: dict, phases: list, leader_id: str):
+    """Advance to the next phase of the plan."""
+    current_idx = ctx.get("current_phase", 0)
+    next_idx = current_idx + 1
+
+    if next_idx >= len(phases):
+        # Mission complete!
+        _complete_mission(mission_id, mission, leader_id)
+        return
+
+    next_phase = phases[next_idx]
+    leader_name = AGENT_MAP[leader_id]["name"].split("—")[0].strip()
+
+    _update_context(mission_id, {
+        "current_phase": next_idx,
+        "interaction_count": 0,
+        "phase_threshold": random.randint(4, 6),
+    })
+
+    _add_message(mission_id, "system", None,
+        f"Phase transition: moving to **{next_phase['name']}**")
+
+    # Leader announces the transition
+    goal = mission.get("goal", "")
+    result = call_agent_llm(
+        leader_id, goal,
+        f"Completed: {phases[current_idx]['name']}\nStarting: {next_phase['name']}\nTasks: {', '.join(next_phase.get('tasks', []))}",
+        "Announce the phase transition to the team. Summarize what was accomplished and brief the team on the new phase. 3-4 sentences."
+    )
+    _add_message(mission_id, "agent", leader_id,
+        result or f"Great work on the previous phase. We're now moving to **{next_phase['name']}**. Team, let's focus on the new objectives.",
+        {"type": "phase_transition", "status": "coordinating", "confidence": 95,
+         "thinking": f"Transitioning from phase {current_idx+1} to {next_idx+1}. Reassigning resources."})
+
+    # Brief assigned agents
+    for agent_id in next_phase.get("assigned_to", [])[:3]:
+        if agent_id == leader_id or agent_id == "team_leader":
+            continue
+        agent = AGENT_MAP.get(agent_id)
+        if not agent:
+            continue
+        brief = call_agent_llm(
+            agent_id, goal,
+            f"New phase: {next_phase['name']}\nYour tasks: {', '.join(next_phase.get('tasks', []))}",
+            "Acknowledge the new phase assignment and describe how you'll approach your tasks. 2 sentences."
+        )
+        _add_message(mission_id, "agent", agent_id,
+            brief or f"On it — starting my {next_phase['name']} tasks now.",
+            {"type": "kickoff", "status": "working", "progress": 5,
+             "current_task": next_phase.get("tasks", [""])[0][:60],
+             "thinking": f"Planning approach for {next_phase['name']}."})
+
+
+def _complete_mission(mission_id: int, mission: dict, leader_id: str):
+    """Transition mission to completed status with a summary."""
+    goal = mission.get("goal", "")
+    _update_status(mission_id, "completed")
+
+    # Leader generates completion summary
+    result = call_agent_llm(
+        leader_id, goal, "",
+        "The mission is complete. Write a brief completion summary (3-4 sentences) highlighting "
+        "key accomplishments, deliverables produced, and next steps the user could take."
+    )
+    _add_message(mission_id, "system", None, "Mission completed! All phases have been executed.")
+    _add_message(mission_id, "agent", leader_id,
+        result or f"Mission complete! The team has successfully executed all phases of the plan for: {goal}",
+        {"type": "completion", "status": "completed", "progress": 100, "confidence": 95,
+         "thinking": "All phases executed. Deliverables produced. Mission successful."})
+
+    # Save agent memories from this mission
+    _save_mission_memories(mission_id, mission)
+
+
+def _save_mission_memories(mission_id: int, mission: dict):
+    """Each agent saves a learning from this mission for future reference."""
+    goal = mission.get("goal", "")
+    ctx = _get_context(mission)
+    user_id = mission.get("user_id")
+    if not user_id:
+        return
+
+    for agent in TEAM_AGENTS[:4]:  # Top 4 agents save memories to keep it fast
+        memory = call_agent_llm(
+            agent["id"], goal, "",
+            "In 1 sentence, what's the most important thing you learned from this mission "
+            "that would help on future projects?"
+        )
+        if memory:
+            with get_cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_memory (agent_id, user_id, mission_id, memory_type, content)
+                       VALUES (%s, %s, %s, 'learning', %s)""",
+                    (agent["id"], user_id, mission_id, memory),
+                )
 
 
 def _generate_agent_interaction(mission_id: int, mission: dict, leader_id: str):
-    """Generate a single agent interaction event."""
+    """Legacy: Generate a single agent interaction event."""
     others = [a for a in TEAM_AGENTS if a["id"] != leader_id]
     random.shuffle(others)
     agent_a = others[0]
@@ -826,65 +1236,53 @@ def _transition_to_executing(mission: dict):
     leader_id = _get_mission_leader(mission)
     leader_name = AGENT_MAP[leader_id]["name"].split("—")[0].strip()
     _update_status(mission_id, "executing")
+
+    # Initialize phase tracking in context
+    _update_context(mission_id, {
+        "current_phase": 0,
+        "interaction_count": 0,
+        "phase_threshold": random.randint(4, 6),
+    })
+
     _add_message(mission_id, "system", None, f"Plan approved! {leader_name} is briefing the team and kicking off execution.")
 
     execution_msgs = _generate_execution_kickoff(mission)
     for msg in execution_msgs:
         _add_message(mission_id, "agent", msg["agent_id"], msg["content"], msg.get("metadata"))
 
+    goal = mission.get("goal", "")
+    kickoff_summary = call_agent_llm(
+        leader_id, goal, "",
+        "All team members have been briefed. Give a confident 2-3 sentence summary confirming "
+        "everyone is aligned and work has begun. Tell the user they can check in anytime."
+    )
     _add_message(
         mission_id, "agent", leader_id,
-        "All team members have been briefed and are now working on their assigned tasks. "
-        "I'm coordinating efforts and monitoring dependencies between teams. "
-        "The team will share progress as they go — check the headquarters to see everything in real-time. "
-        "You can check in anytime or just let us handle it.",
-        {"reasoning": "Confirming all agents are aligned and work streams are active. Monitoring dependencies between teams.", "type": "kickoff"}
+        kickoff_summary or (
+            "All team members have been briefed and are now working on their assigned tasks. "
+            "I'm coordinating efforts and monitoring dependencies. "
+            "Check the headquarters to see progress in real-time, or check in anytime."
+        ),
+        {"type": "kickoff", "status": "coordinating", "confidence": 95,
+         "thinking": "All agents aligned and work streams active. Monitoring dependencies."}
     )
 
 
 def _generate_execution_kickoff(mission: dict) -> list:
     messages = []
+    goal = mission.get("goal", "")
     plan = mission.get("plan")
+    if isinstance(plan, str):
+        try:
+            plan = json.loads(plan)
+        except (json.JSONDecodeError, TypeError):
+            plan = {}
 
-    kickoff_data = {
-        "market_researcher": {
-            "content": "Starting deep-dive market analysis. I'm pulling data on target industries and mapping competitor positioning. My goal is to have 50 validated pain points documented within the first week. I'll share my findings with Jordan for product strategy alignment.",
-            "reasoning": "Beginning with broad market scan, then narrowing to specific segments. Using competitive intelligence frameworks to identify gaps we can exploit.",
-            "task": "Market analysis & competitive research"
-        },
-        "product_strategist": {
-            "content": "I'm defining the core feature set based on our discussions. Working on the PRD now — I'll have the initial roadmap ready for review within 3 days. Coordinating with Sam on technical feasibility for each feature.",
-            "reasoning": "Prioritizing features by impact vs. effort matrix. Focusing on the 20% of features that deliver 80% of value for our target users.",
-            "task": "Product roadmap & feature specification"
-        },
-        "core_engineer": {
-            "content": "Setting up the development environment and architecting the core system. I'm going with a microservices approach for scalability. Sprint 1 focus: authentication, core data models, and the primary API endpoints. Target: MVP backend in 4 weeks.",
-            "reasoning": "Chose microservices over monolith for better scaling and team parallelism. Starting with the most critical path items to unblock other team members.",
-            "task": "System architecture & MVP development"
-        },
-        "integration_engineer": {
-            "content": "Spinning up the cloud infrastructure now. CI/CD pipeline will be ready by end of day. I'm also mapping out the integration points — starting with the most critical third-party APIs. Target: 5+ integrations ready for beta.",
-            "reasoning": "Infrastructure-first approach ensures Sam can deploy continuously. Prioritizing integrations by user-facing impact and technical complexity.",
-            "task": "Infrastructure setup & API integrations"
-        },
-        "tester_compliance": {
-            "content": "Setting up the automated testing framework and establishing our quality gates. I'm also starting the GDPR compliance checklist — we need to be compliant from day one, not as an afterthought. Running initial security scans on the architecture.",
-            "reasoning": "Shift-left testing strategy: catch bugs early when they're cheapest to fix. Compliance requirements will shape data handling patterns across all teams.",
-            "task": "QA framework & compliance audit"
-        },
-        "sales_marketing": {
-            "content": "Building the go-to-market strategy now. Starting with our ideal customer profile based on Maya's research. I'm designing the landing page and setting up our LinkedIn outreach sequences. Target: 20 beta users in Month 2.",
-            "reasoning": "Starting marketing before product is ready creates demand and validates messaging. A/B testing outreach templates to optimize conversion from day one.",
-            "task": "GTM strategy & beta user acquisition"
-        },
-        "fundraising_ops": {
-            "content": "Financial model is in progress — projecting 18-month runway scenarios. I'm tracking our burn rate from day one and building the pitch deck for potential investors. Targeting CAC:LTV ratio > 1:3 as our north star metric.",
-            "reasoning": "Early financial modeling helps us make smart resource allocation decisions. Building investor materials now so we're ready when the time is right.",
-            "task": "Financial modeling & fundraising prep"
-        }
-    }
+    phases = plan.get("phases", []) if isinstance(plan, dict) else []
+    first_phase = phases[0] if phases else None
+    phase_desc = f"Phase: {first_phase['name']}\nTasks: {', '.join(first_phase.get('tasks', []))}" if first_phase else ""
 
-    # Create agent-to-agent interactions during kickoff
+    # Agent-to-agent interaction map for visual walking animations
     kickoff_interactions = [
         ("market_researcher", "product_strategist"),
         ("product_strategist", "core_engineer"),
@@ -896,29 +1294,43 @@ def _generate_execution_kickoff(mission: dict) -> list:
     ]
     interaction_map = {pair[0]: pair[1] for pair in kickoff_interactions}
 
+    # Get agents assigned to first phase for richer kickoff
+    assigned_to_phase1 = set(first_phase.get("assigned_to", [])) if first_phase else set()
+
     for agent in TEAM_AGENTS[1:]:
-        data = kickoff_data.get(agent["id"], {})
-        phase = _get_agent_phase(agent["id"], plan)
+        agent_phase = _get_agent_phase(agent["id"], plan)
+        is_active = agent["id"] in assigned_to_phase1
         to_agent = interaction_map.get(agent["id"])
 
-        if data:
-            content = data["content"]
-            metadata = {
-                "reasoning": data["reasoning"],
-                "thinking": data["reasoning"],
-                "current_task": data["task"],
-                "status": "working"
-            }
-            if to_agent:
-                metadata["to_agent"] = to_agent
+        # Use LLM for agents assigned to the first phase
+        if is_active:
+            result = call_agent_llm(
+                agent["id"], goal, phase_desc,
+                "Execution is starting. Describe what you're beginning work on right now. "
+                "Be specific to the mission goal and mention which teammate you'll coordinate with. 2-3 sentences."
+            )
+            thinking = call_agent_llm(
+                agent["id"], goal, "",
+                "In 1 sentence, describe your strategic approach to your assigned tasks."
+            )
         else:
-            content = f"Starting work on my assigned tasks. {phase}"
-            metadata = {"status": "working", "thinking": f"Reviewing assigned tasks and identifying priority items. Planning my approach for maximum efficiency."}
+            result = None
+            thinking = None
+
+        content = result or f"Starting work on my assigned tasks. {agent_phase}"
+        metadata = {
+            "thinking": thinking or f"Reviewing assigned tasks. Planning approach for maximum efficiency.",
+            "current_task": (first_phase.get("tasks", [""])[0] if is_active else agent["role"])[:60],
+            "status": "working",
+            "progress": 5 if is_active else 0,
+        }
+        if to_agent:
+            metadata["to_agent"] = to_agent
 
         messages.append({
             "agent_id": agent["id"],
             "content": content,
-            "metadata": metadata
+            "metadata": metadata,
         })
 
     return messages
@@ -970,46 +1382,45 @@ def _generate_leader_response(mission: dict, goal: str, history: list, leader_id
         for m in history[-10:]
     )
 
-    leader = AGENT_MAP.get(leader_id, AGENT_MAP["team_leader"])
-    leader_first_name = leader["name"].split("—")[0].strip()
-    system_prompt = f"""You are {leader_first_name}, the elected project lead for this mission. Your role: {leader['role']}.
-Your team includes: Alex (Team Leader), Maya (Market Research), Jordan (Product Strategy),
-Sam (Lead Engineer), Riley (Integration/DevOps), Casey (QA/Compliance), Taylor (Growth/Marketing),
-Morgan (Operations/Finance).
+    status = mission.get("status", "gathering_info")
+    instruction = {
+        "gathering_info": (
+            "The user just shared their goal or answered questions. "
+            "Ask 2-3 smart, specific follow-up questions to clarify scope, target audience, "
+            "budget, timeline, or technical requirements. Be conversational and enthusiastic. "
+            "If you already have enough info, tell the user to say 'Go ahead' to start planning."
+        ),
+        "awaiting_approval": (
+            "The user has concerns about the plan. Address them specifically and offer to adjust. "
+            "If they seem ready, remind them to say 'Approve' to start execution."
+        ),
+        "executing": (
+            "Give a brief, specific progress update on what the team is currently working on. "
+            "Reference specific team members and their tasks. Be concrete about milestones."
+        ),
+    }.get(status, "Respond helpfully to the user's message.")
 
-The user has given the goal: "{goal}"
-Current mission status: {mission.get('status', 'gathering_info')}
-
-If status is 'gathering_info': Ask 2-3 smart, specific follow-up questions to clarify scope, target audience, 
-budget constraints, timeline preferences, or technical requirements. Be conversational and enthusiastic.
-Show you understand the ambition. Don't ask more than 3 questions at a time.
-
-If status is 'awaiting_approval': Address user's concerns about the plan and offer to adjust.
-
-If status is 'executing': Give a brief progress update on what the team is working on.
-
-Keep responses concise (under 200 words). Be direct, confident, and show expertise."""
-
-    result = _try_llm_call(system_prompt, conversation_text or f"New goal: {goal}")
+    result = call_agent_llm(leader_id, goal, conversation_text or f"New goal: {goal}", instruction)
     if result:
         return result
 
-    if mission.get("status") == "gathering_info" and len(history) <= 2:
+    # Fallbacks
+    if status == "gathering_info" and len(history) <= 2:
         return (
             f"Great goal! I'm excited to help make this happen. Before my team and I dive in, "
             f"I need to understand a few things:\n\n"
-            f"1. **Target Audience** — Who is this primarily for? Do you have a specific demographic or market in mind?\n\n"
-            f"2. **Timeline & Budget** — What's your ideal timeline? Are there budget constraints we should factor in?\n\n"
-            f"3. **Competitive Edge** — What should make this stand out from existing solutions? Any specific features that are must-haves?\n\n"
-            f"Once I have these details, I'll brief the team and we'll put together a concrete plan for you."
+            f"1. **Target Audience** — Who is this primarily for?\n\n"
+            f"2. **Timeline & Budget** — What's your ideal timeline? Any budget constraints?\n\n"
+            f"3. **Competitive Edge** — What should make this stand out?\n\n"
+            f"Once I have these details, I'll brief the team and build a concrete plan."
         )
-    elif mission.get("status") == "gathering_info":
+    elif status == "gathering_info":
         return (
             "Thanks for those details! That gives us a much clearer picture. "
-            "If you're happy with the direction, say **\"Go ahead\"** or **\"Let's do it\"** "
-            "and I'll get the team together to build out a full plan with timelines and milestones."
+            "If you're happy with the direction, say **\"Go ahead\"** "
+            "and I'll get the team together to build out a full plan."
         )
-    elif mission.get("status") == "awaiting_approval":
+    elif status == "awaiting_approval":
         return (
             "I understand your concerns. I can adjust the plan — just let me know what you'd like changed. "
             "Or if you're ready, say **\"Approve\"** and we'll get started right away."
@@ -1017,7 +1428,7 @@ Keep responses concise (under 200 words). Be direct, confident, and show experti
     else:
         return (
             "The team is making progress! Everyone is working on their assigned tasks. "
-            "I'll keep you posted on any major milestones. Feel free to ask me about any specific area."
+            "I'll keep you posted on any major milestones."
         )
 
 
@@ -1025,65 +1436,57 @@ def _generate_team_discussion(mission: dict, history: list) -> list:
     goal = mission["goal"]
     messages = []
 
-    discussion_data = [
-        ("market_researcher", 
-         f"I've done preliminary research on the market for this goal. There's significant opportunity here, but we need to be strategic about positioning. The competitive landscape has some established players, but I've identified key gaps we can exploit. I'll have my full analysis with 50 validated pain points ready within the week.",
-         "Scanning market databases and competitor APIs. Initial TAM estimate looks promising. Cross-referencing with industry reports to validate assumptions."),
-        ("product_strategist", 
-         f"Based on Maya's initial research, I'm thinking we should focus on a phased approach. Phase 1 should be the core value proposition — the thing that makes users say 'I need this.' I'm designing the feature roadmap now with quarterly update cycles based on user feedback loops.",
-         "Evaluating Maya's market gaps against technical feasibility. Prioritizing features using RICE framework (Reach, Impact, Confidence, Effort)."),
-        ("core_engineer", 
-         f"From a technical standpoint, I can architect this using modern, scalable infrastructure. I'll set up the core system in the first sprint with a target of MVP backend in 4 weeks. Building with RLHF-ready agent communication protocols so we can iterate based on real usage.",
-         "Evaluating microservices vs monolith tradeoffs. Leaning toward microservices for team parallelism. Will need Riley's input on deployment topology."),
-        ("integration_engineer", 
-         f"I'll handle the deployment pipeline and make sure we have proper monitoring from day one. I've mapped out the integrations we'll need — targeting HubSpot, Salesforce, and 3 other critical APIs for launch. I can have the infrastructure ready in parallel with Sam's core development. Targeting 95% uptime from day one.",
-         "Reviewing API documentation for target integrations. CI/CD pipeline will use GitHub Actions with automated testing gates. Need Casey to define test criteria."),
-        ("tester_compliance", 
-         f"I'll set up automated testing from the start — that's non-negotiable for quality. I'm also reviewing GDPR and data security requirements. We need to be compliant from day one, not as an afterthought. My target: zero critical bugs in beta. Running initial bias checks on any AI components.",
-         "Establishing test pyramid: unit > integration > e2e. GDPR checklist started — data mapping, consent flows, right-to-deletion. Need Sam's data model to complete DPA."),
-        ("sales_marketing", 
-         f"I'm already thinking about our go-to-market strategy. Based on Maya's target audience data, I'll create targeted LinkedIn and email campaigns. My target is 20 beta users in Month 2. I'll start A/B testing outreach messages this week. Community building starts now — we need buzz before launch.",
-         "Designing ICP (Ideal Customer Profile) based on Maya's research. Will run 3 outreach variants simultaneously. Landing page copy needs to reflect Jordan's core value prop."),
-        ("fundraising_ops", 
-         f"I've put together initial cost projections and I'm modeling our CAC:LTV ratios — targeting > 1:3. I'll track our burn rate closely and have the pitch deck ready by Month 2. Also exploring revenue models that align with this type of product. Target: secure equivalent of $1M in angel funding by Month 3.",
-         "Building 18-month financial model with 3 scenarios (conservative, base, optimistic). Revenue model analysis: SaaS subscription vs usage-based vs hybrid. Will need Taylor's acquisition cost data for unit economics."),
+    # Define conversation flow: who talks, who they address, and their fallback
+    discussion_flow = [
+        ("market_researcher", {"to_agent": "product_strategist"},
+         "Share your initial market analysis for this goal. Mention specific data points, competitor landscape, and target audience. Address Jordan."),
+        ("product_strategist", {"to_agent": "core_engineer", "reply_to": "market_researcher"},
+         "Build on Maya's research. Propose the core feature set and phased roadmap. Address Sam about technical feasibility."),
+        ("core_engineer", {"to_agent": "integration_engineer", "reply_to": "product_strategist"},
+         "Respond to Jordan's specs. Propose architecture, tech stack, and MVP timeline. Coordinate with Riley on deployment."),
+        ("integration_engineer", {"to_agent": "tester_compliance", "reply_to": "core_engineer"},
+         "Build on Sam's architecture. Describe infrastructure, CI/CD, and integration plan. Coordinate with Casey on testing."),
+        ("tester_compliance", {"to_agent": "sales_marketing", "reply_to": "integration_engineer"},
+         "Outline your QA strategy, security audit plan, and compliance requirements. Mention what Taylor needs for launch clearance."),
+        ("sales_marketing", {"to_agent": "fundraising_ops"},
+         "Describe your go-to-market strategy, user acquisition plan, and growth targets. Connect with Morgan on budget."),
+        ("fundraising_ops", {"reply_to": "sales_marketing"},
+         "Share financial projections, revenue model options, and fundraising strategy. Reference Taylor's acquisition cost estimates."),
     ]
 
-    system_prompt = f"""You are {{agent_name}}, the {{agent_role}} on an AI team. The team goal is: "{goal}"
-    
-Write a brief (2-3 sentences) contribution to the team discussion from your professional perspective. 
-Be specific to the goal, show expertise, and reference what you'll actually do. Reference other team members by name when relevant. Be concise and actionable."""
+    # Accumulate discussion so each agent sees what previous agents said
+    discussion_so_far = f"Mission goal: {goal}\n\nTeam planning discussion:\n"
 
-    # Define who each agent addresses during discussion (creates conversation threads)
-    agent_interactions = {
-        "market_researcher": {"to_agent": "product_strategist"},  # Maya talks to Jordan
-        "product_strategist": {"to_agent": "core_engineer", "reply_to": "market_researcher"},  # Jordan replies to Maya, talks to Sam
-        "core_engineer": {"to_agent": "integration_engineer", "reply_to": "product_strategist"},  # Sam replies to Jordan, talks to Riley
-        "integration_engineer": {"to_agent": "tester_compliance", "reply_to": "core_engineer"},  # Riley replies to Sam, talks to Casey
-        "tester_compliance": {"to_agent": "sales_marketing", "reply_to": "integration_engineer"},  # Casey replies to Riley, talks to Taylor
-        "sales_marketing": {"to_agent": "fundraising_ops"},  # Taylor talks to Morgan
-        "fundraising_ops": {"reply_to": "sales_marketing"},  # Morgan replies to Taylor
-    }
-
-    for agent_id, fallback, reasoning in discussion_data:
-        agent = AGENT_MAP[agent_id]
-        result = _try_llm_call(
-            system_prompt.replace("{{agent_name}}", agent["name"].split("—")[0].strip())
-                        .replace("{{agent_role}}", agent["role"]),
-            f"Goal: {goal}"
+    for agent_id, interaction, instruction in discussion_flow:
+        result = call_agent_llm(
+            agent_id, goal, discussion_so_far,
+            f"{instruction}\n\nKeep it to 2-3 sentences. Be specific to the mission goal."
         )
-        interaction = agent_interactions.get(agent_id, {})
+
+        agent = AGENT_MAP[agent_id]
+        fallback = f"I'm analyzing the {agent['role'].lower()} angle for this mission. I'll have my initial findings ready shortly and will coordinate with the team."
+        content = result or fallback
+
+        # Generate thinking via separate quick call, or use a default
+        thinking = call_agent_llm(
+            agent_id, goal, "",
+            f"In 1-2 sentences, describe your internal reasoning about: {goal}. Think out loud about risks, opportunities, and your approach.",
+        )
+        thinking = thinking or f"Analyzing {goal} from a {agent['role'].lower()} perspective."
+
         messages.append({
             "agent_id": agent_id,
-            "content": result or fallback,
+            "content": content,
             "metadata": {
-                "reasoning": reasoning,
-                "thinking": reasoning,
+                "thinking": thinking,
                 "phase": "planning",
                 "status": "analyzing",
                 **interaction,
             }
         })
+
+        agent_name = agent["name"].split("—")[0].strip()
+        discussion_so_far += f"{agent_name}: {content}\n\n"
 
     return messages
 
@@ -1091,7 +1494,16 @@ Be specific to the goal, show expertise, and reference what you'll actually do. 
 def _generate_plan(mission: dict, history: list) -> dict:
     goal = mission["goal"]
 
+    # Build context from user conversation
+    convo_context = "\n".join(
+        f"{'User' if m.get('role') == 'user' else m.get('agent_name', 'System')}: {m.get('content', '')}"
+        for m in history[-15:] if m.get("content")
+    )
+
     system_prompt = f"""Create a project plan for this goal: "{goal}"
+
+The user provided these details during discovery:
+{convo_context}
 
 Return a JSON object with this exact structure:
 {{
@@ -1114,15 +1526,14 @@ Return a JSON object with this exact structure:
 Use these agent IDs: market_researcher, product_strategist, core_engineer, integration_engineer, tester_compliance, sales_marketing, fundraising_ops.
 Create 4-6 phases. Be specific and realistic. Return ONLY valid JSON."""
 
-    result = _try_llm_call(system_prompt, f"Goal: {goal}")
-    if result:
-        try:
-            cleaned = result.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0]
-            return json.loads(cleaned)
-        except (json.JSONDecodeError, Exception) as e:
-            logger.warning(f"Failed to parse LLM plan: {e}")
+    leader_id = _get_mission_leader(mission)
+    result = call_agent_json(
+        leader_id, goal, convo_context,
+        system_prompt,
+        max_tokens=2000,
+    )
+    if result and isinstance(result, dict) and "phases" in result:
+        return result
 
     return {
         "title": f"Mission: {goal[:80]}",
@@ -1239,6 +1650,41 @@ def _get_agent_phase(agent_id: str, plan) -> str:
         if agent_id in phase.get("assigned_to", []):
             return f"I'm assigned to **{phase['name']}** — working on: {', '.join(phase.get('tasks', [])[:2])}."
     return "Reviewing the plan and preparing to support the team."
+
+
+def get_deliverables(mission_id: int) -> list:
+    """Get all deliverables produced for a mission."""
+    with get_cursor() as cur:
+        cur.execute(
+            """SELECT id, mission_id, phase_name, agent_id, title, content,
+                      deliverable_type, metadata, created_at
+               FROM mission_deliverables WHERE mission_id = %s ORDER BY created_at""",
+            (mission_id,),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            if r.get("created_at") and hasattr(r["created_at"], "isoformat"):
+                r["created_at"] = r["created_at"].isoformat()
+            if r.get("agent_id") and r["agent_id"] in AGENT_MAP:
+                r["agent"] = AGENT_MAP[r["agent_id"]]
+        return rows
+
+
+def get_agent_memories(agent_id: str, user_id: int, limit: int = 10) -> list:
+    """Get an agent's memories from previous missions."""
+    with get_cursor() as cur:
+        cur.execute(
+            """SELECT id, agent_id, mission_id, memory_type, content, created_at
+               FROM agent_memory
+               WHERE agent_id = %s AND user_id = %s
+               ORDER BY created_at DESC LIMIT %s""",
+            (agent_id, user_id, limit),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            if r.get("created_at") and hasattr(r["created_at"], "isoformat"):
+                r["created_at"] = r["created_at"].isoformat()
+        return rows
 
 
 def _serialize_mission(mission: dict) -> dict:

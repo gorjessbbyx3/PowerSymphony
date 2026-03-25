@@ -87,3 +87,17 @@ async def get_votes(mission_id: int, request: Request):
     _get_user_id(request)
     votes = mission_service.get_votes(mission_id)
     return {"votes": votes}
+
+
+@router.get("/{mission_id}/deliverables")
+async def get_deliverables(mission_id: int, request: Request):
+    _get_user_id(request)
+    deliverables = mission_service.get_deliverables(mission_id)
+    return {"deliverables": deliverables}
+
+
+@router.get("/agents/{agent_id}/memory")
+async def get_agent_memory(agent_id: str, request: Request):
+    user_id = _get_user_id(request)
+    memories = mission_service.get_agent_memories(agent_id, user_id)
+    return {"memories": memories}
